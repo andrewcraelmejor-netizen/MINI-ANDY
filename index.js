@@ -4,6 +4,8 @@ const {
   DisconnectReason,
   fetchLatestBaileysVersion,
   downloadContentFromMessage,
+  prepareWAMessageMedia,
+  generateWAMessageFromContent,
 } = require('@whiskeysockets/baileys');
 const ffmpegPath = require('@ffmpeg-installer/ffmpeg').path;
 const pino = require('pino');
@@ -186,7 +188,7 @@ async function startMiniAndy() {
       const id = `${Date.now()}`;
       const inputPath = path.join(TEMP_DIR, `${id}.mp4`);
       const webpPath = path.join(TEMP_DIR, `${id}.webp`);
-      const audioPath = path.join(TEMP_DIR, `${id}.mp3`);
+      const oggPath = path.join(TEMP_DIR, `${id}.ogg`);
       let hasAudio = false;
 
       try {
@@ -212,7 +214,7 @@ async function startMiniAndy() {
           webpPath,
         ]);
 
-        // 2. Intentar extraer el audio del video (hasta 5s)
+        // 2. Extraer audio en formato OGG Opus (hasta 5s)
         try {
           await runFfmpeg([
             '-y',
@@ -221,13 +223,13 @@ async function startMiniAndy() {
             '-t',
             '5',
             '-vn',
-            '-acodec',
-            'libmp3lame',
-            '-q:a',
-            '4',
-            audioPath,
+            '-c:a',
+            'libopus',
+            '-b:a',
+            '64k',
+            oggPath,
           ]);
-          if (fs.existsSync(audioPath) && fs.statSync(audioPath).size > 500) {
+          if (fs.existsSync(oggPath) && fs.statSync(oggPath).size > 200) {
             hasAudio = true;
           }
         } catch (_) {
@@ -235,15 +237,35 @@ async function startMiniAndy() {
         }
 
         const stickerBuffer = fs.readFileSync(webpPath);
-        await sendBotReply({ sticker: stickerBuffer });
+        const stickerMedia = await prepareWAMessageMedia(
+          { sticker: stickerBuffer },
+          { upload: sock.waUploadToServer }
+        );
+
+        const stickerMessage = { ...stickerMedia.stickerMessage };
 
         if (hasAudio) {
-          const audioBuffer = fs.readFileSync(audioPath);
-          await sendBotReply({
-            audio: audioBuffer,
-            mimetype: 'audio/mpeg',
-            ptt: false,
-          });
+          const audioBuffer = fs.readFileSync(oggPath);
+          const audioMedia = await prepareWAMessageMedia(
+            { audio: audioBuffer, mimetype: 'audio/ogg; codecs=opus', ptt: false },
+            { upload: sock.waUploadToServer }
+          );
+          if (audioMedia.audioMessage) {
+            // Adjunta el audio al sticker en un solo mensaje
+            stickerMessage[26] = audioMedia.audioMessage;
+          }
+        }
+
+        const waMsg = generateWAMessageFromContent(
+          chatId,
+          { stickerMessage },
+          { userJid: sock.user?.id || chatId, quoted: msg }
+        );
+
+        await sock.relayMessage(chatId, waMsg.message, { messageId: waMsg.key.id });
+        if (waMsg.key?.id) {
+          sentBotIds.add(waMsg.key.id);
+          setTimeout(() => sentBotIds.delete(waMsg.key.id), 60000);
         }
       } catch (err) {
         console.error(`[${BOT_NAME}] Error convirtiendo sticker:`, err.message);
@@ -251,7 +273,7 @@ async function startMiniAndy() {
           text: `*[${BOT_NAME}]* No pude convertir el video. Asegúrate de que sea corto (hasta 5s).`,
         });
       } finally {
-        for (const f of [inputPath, webpPath, audioPath]) {
+        for (const f of [inputPath, webpPath, oggPath]) {
           if (fs.existsSync(f)) fs.unlinkSync(f);
         }
       }
