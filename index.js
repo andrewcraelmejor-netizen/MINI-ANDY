@@ -14,7 +14,6 @@ const BOT_NAME = 'MINI ANDY';
 const TEMP_DIR = path.join(__dirname, 'temp_mini_andy');
 if (!fs.existsSync(TEMP_DIR)) fs.mkdirSync(TEMP_DIR, { recursive: true });
 
-// Servidor web obligatorio para que Render mantenga vivo el servicio
 http.createServer((req, res) => {
   res.writeHead(200, { 'Content-Type': 'text/plain' });
   res.end(`${BOT_NAME} activo`);
@@ -29,6 +28,8 @@ function runCmd(cmd) {
   });
 }
 
+let pairingRequested = false;
+
 async function startMiniAndy() {
   const { state, saveCreds } = await useMultiFileAuthState('./auth_mini_andy');
 
@@ -38,10 +39,19 @@ async function startMiniAndy() {
     browser: ['Ubuntu', 'Chrome', '20.0.04'],
   });
 
-  // Vinculación por código de 8 dígitos usando variable de entorno NUMERO_BOT
-  if (!sock.authState.creds.registered) {
-    const phoneNumber = (process.env.NUMERO_BOT || '').replace(/[^0-9]/g, '');
-    if (phoneNumber) {
+  sock.ev.on('creds.update', saveCreds);
+
+  sock.ev.on('connection.update', async ({ connection, lastDisconnect }) => {
+    if (connection === 'open') {
+      pairingRequested = false;
+      console.log(`[${BOT_NAME}] ¡Conectado y listo en WhatsApp!`);
+    } else if (connection === 'connecting' && !sock.authState.creds.registered && !pairingRequested) {
+      const phoneNumber = (process.env.NUMERO_BOT || '').replace(/[^0-9]/g, '');
+      if (!phoneNumber) {
+        console.log(`[${BOT_NAME}] Falta configurar NUMERO_BOT en Render (ej: 573001234567)`);
+        return;
+      }
+      pairingRequested = true;
       setTimeout(async () => {
         try {
           const code = await sock.requestPairingCode(phoneNumber);
@@ -49,24 +59,17 @@ async function startMiniAndy() {
           console.log(`[${BOT_NAME}] TU CODIGO DE VINCULACION: ${code}`);
           console.log(`========================================\n`);
         } catch (err) {
-          console.error('Error pidiendo código:', err.message);
+          pairingRequested = false;
+          console.error(`[${BOT_NAME}] Error pidiendo código:`, err.message);
         }
-      }, 4000);
-    } else {
-      console.log(`[${BOT_NAME}] Falta configurar NUMERO_BOT en Render (ej: 573001234567)`);
-    }
-  }
-
-  sock.ev.on('creds.update', saveCreds);
-
-  sock.ev.on('connection.update', ({ connection, lastDisconnect }) => {
-    if (connection === 'close') {
+      }, 3000);
+    } else if (connection === 'close') {
       const code = lastDisconnect?.error?.output?.statusCode;
       const shouldReconnect = code !== DisconnectReason.loggedOut;
       console.log(`[${BOT_NAME}] Desconectado (${code}). Reconectando: ${shouldReconnect}`);
-      if (shouldReconnect) startMiniAndy();
-    } else if (connection === 'open') {
-      console.log(`[${BOT_NAME}] ¡Conectado y listo en WhatsApp!`);
+      if (shouldReconnect) {
+        setTimeout(() => startMiniAndy(), 5000);
+      }
     }
   });
 
