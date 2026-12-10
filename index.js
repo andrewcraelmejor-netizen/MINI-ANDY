@@ -1,4 +1,134 @@
-  // IDs de mensajes enviados por el propio bot para evitar bucles
+const {
+  default: makeWASocket,
+  useMultiFileAuthState,
+  DisconnectReason,
+  fetchLatestBaileysVersion,
+  downloadContentFromMessage,
+} = require('@whiskeysockets/baileys');
+const ffmpegPath = require('@ffmpeg-installer/ffmpeg').path;
+const pino = require('pino');
+const fs = require('fs');
+const path = require('path');
+const http = require('http');
+const { execFile } = require('child_process');
+
+const BOT_NAME = 'MINI ANDY';
+const AUTH_DIR = path.join(__dirname, 'auth_mini_andy');
+const TEMP_DIR = path.join(__dirname, 'temp_mini_andy');
+
+if (!fs.existsSync(AUTH_DIR)) fs.mkdirSync(AUTH_DIR, { recursive: true });
+if (!fs.existsSync(TEMP_DIR)) fs.mkdirSync(TEMP_DIR, { recursive: true });
+
+if (process.env.SESSION_BASE64 && fs.readdirSync(AUTH_DIR).length === 0) {
+  try {
+    const raw = Buffer.from(process.env.SESSION_BASE64, 'base64').toString('utf8');
+    const filesMap = JSON.parse(raw);
+    for (const [fileName, contentB64] of Object.entries(filesMap)) {
+      fs.writeFileSync(path.join(AUTH_DIR, fileName), Buffer.from(contentB64, 'base64'));
+    }
+    console.log(`[${BOT_NAME}] Sesión restaurada desde SESSION_BASE64.`);
+  } catch (e) {
+    console.error(`[${BOT_NAME}] No se pudo restaurar SESSION_BASE64:`, e.message);
+  }
+}
+
+http.createServer((req, res) => {
+  res.writeHead(200, { 'Content-Type': 'text/plain; charset=utf-8' });
+  res.end(`${BOT_NAME} en línea`);
+}).listen(process.env.PORT || 3000);
+
+function runFfmpeg(args) {
+  return new Promise((resolve, reject) => {
+    execFile(ffmpegPath, args, (err, stdout, stderr) => {
+      if (err) return reject(new Error(stderr || err.message));
+      resolve(stdout);
+    });
+  });
+}
+
+let pairingAttempted = false;
+let reconnectTimer = null;
+
+async function startMiniAndy() {
+  if (reconnectTimer) {
+    clearTimeout(reconnectTimer);
+    reconnectTimer = null;
+  }
+
+  const { state, saveCreds } = await useMultiFileAuthState(AUTH_DIR);
+  const { version } = await fetchLatestBaileysVersion();
+
+  const sock = makeWASocket({
+    version,
+    auth: state,
+    logger: pino({ level: 'silent' }),
+    browser: ['Mac OS', 'Chrome', '124.0.0'],
+    printQRInTerminal: false,
+  });
+
+  sock.ev.on('creds.update', saveCreds);
+
+  sock.ev.on('connection.update', async (update) => {
+    const { connection, lastDisconnect } = update;
+
+    if (connection === 'open') {
+      pairingAttempted = false;
+      console.log(`\n========================================`);
+      console.log(`[${BOT_NAME}] ¡CONECTADO Y LISTO EN WHATSAPP!`);
+      console.log(`========================================\n`);
+
+      try {
+        const files = fs.readdirSync(AUTH_DIR);
+        const dump = {};
+        for (const f of files) {
+          const full = path.join(AUTH_DIR, f);
+          if (fs.statSync(full).isFile()) {
+            dump[f] = fs.readFileSync(full).toString('base64');
+          }
+        }
+        const b64 = Buffer.from(JSON.stringify(dump)).toString('base64');
+        console.log(`[${BOT_NAME}] Guarda esto en SESSION_BASE64 si usas hosting efímero:`);
+        console.log(b64.slice(0, 120) + '... (total ' + b64.length + ' chars)');
+      } catch (_) {}
+    }
+
+    if (connection === 'connecting' && !state.creds.registered && !pairingAttempted) {
+      const phoneNumber = (process.env.NUMERO_BOT || '').replace(/[^0-9]/g, '');
+      if (!phoneNumber) {
+        console.log(`[${BOT_NAME}] Configura NUMERO_BOT con código de país (ej: 573001234567).`);
+        return;
+      }
+      pairingAttempted = true;
+      setTimeout(async () => {
+        try {
+          const code = await sock.requestPairingCode(phoneNumber);
+          console.log(`\n========================================`);
+          console.log(`[${BOT_NAME}] CODIGO DE VINCULACION: ${code}`);
+          console.log(`========================================\n`);
+        } catch (err) {
+          console.error(`[${BOT_NAME}] Error al solicitar pairing code:`, err.message);
+        }
+      }, 4000);
+    }
+
+    if (connection === 'close') {
+      const statusCode = lastDisconnect?.error?.output?.statusCode;
+      const loggedOut = statusCode === DisconnectReason.loggedOut;
+      console.log(`[${BOT_NAME}] Conexión cerrada. Código: ${statusCode || 'desconocido'}`);
+
+      if (loggedOut) {
+        console.log(`[${BOT_NAME}] Sesión cerrada desde WhatsApp. Borra auth_mini_andy para volver a vincular.`);
+        return;
+      }
+
+      const delay = statusCode === 405 ? 20000 : 6000;
+      console.log(`[${BOT_NAME}] Reintentando en ${delay / 1000}s...`);
+      reconnectTimer = setTimeout(() => {
+        startMiniAndy();
+      }, delay);
+    }
+  });
+
   const sentBotIds = new Set();
 
   sock.ev.on('messages.upsert', async ({ messages, type }) => {
@@ -6,7 +136,6 @@
     const msg = messages[0];
     if (!msg.message) return;
 
-    // Ignorar únicamente mensajes que el bot mismo envió
     if (msg.key.id && sentBotIds.has(msg.key.id)) return;
 
     const chatId = msg.key.remoteJid;
@@ -94,3 +223,6 @@
       }
     }
   });
+}
+
+startMiniAndy();
