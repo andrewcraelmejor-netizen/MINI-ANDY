@@ -20,15 +20,17 @@ const BOT_NAME = 'MINI ANDY';
 const AUTH_DIR = path.join(__dirname, 'auth_mini_andy');
 const TEMP_DIR = path.join(__dirname, 'temp_mini_andy');
 
-// Opcional: pon aquí un enlace directo a un archivo de audio (.mp3 o .ogg) de "Manual"
-// o sube directamente `manual.mp3` / `manual.ogg` a la raíz del repositorio.
 const MANUAL_AUDIO_URL = process.env.MANUAL_AUDIO_URL || '';
 
 const MANUAL_AUDIO_CANDIDATES = [
+  path.join(__dirname, 'Anuel AA - El Manual (Audio Oficial).mp4'),
   path.join(__dirname, 'manual.ogg'),
   path.join(__dirname, 'manual.mp3'),
+  path.join(__dirname, 'manual.mp4'),
+  path.join(__dirname, 'media', 'Anuel AA - El Manual (Audio Oficial).mp4'),
   path.join(__dirname, 'media', 'manual.ogg'),
   path.join(__dirname, 'media', 'manual.mp3'),
+  path.join(__dirname, 'media', 'manual.mp4'),
 ];
 
 if (!fs.existsSync(AUTH_DIR)) fs.mkdirSync(AUTH_DIR, { recursive: true });
@@ -98,11 +100,39 @@ function downloadFileToTemp(url, destPath, redirectsLeft = 4) {
   });
 }
 
+function findManualByKeywordInDir(dirPath) {
+  if (!fs.existsSync(dirPath)) return null;
+  const entries = fs.readdirSync(dirPath);
+  for (const name of entries) {
+    const lower = name.toLowerCase();
+    if (
+      lower.includes('manual') &&
+      (lower.endsWith('.mp4') || lower.endsWith('.mp3') || lower.endsWith('.ogg'))
+    ) {
+      const full = path.join(dirPath, name);
+      if (fs.statSync(full).isFile() && fs.statSync(full).size > 200) {
+        return full;
+      }
+    }
+  }
+  return null;
+}
+
 async function resolveManualAudioSource(tempId) {
   for (const candidate of MANUAL_AUDIO_CANDIDATES) {
     if (fs.existsSync(candidate) && fs.statSync(candidate).size > 200) {
       return { filePath: candidate, cleanupPath: null };
     }
+  }
+
+  const rootMatch = findManualByKeywordInDir(__dirname);
+  if (rootMatch) {
+    return { filePath: rootMatch, cleanupPath: null };
+  }
+
+  const mediaMatch = findManualByKeywordInDir(path.join(__dirname, 'media'));
+  if (mediaMatch) {
+    return { filePath: mediaMatch, cleanupPath: null };
   }
 
   if (MANUAL_AUDIO_URL && MANUAL_AUDIO_URL.trim()) {
@@ -322,7 +352,7 @@ async function startMiniAndy() {
           });
         } else {
           await sendBotReply({
-            text: `_(Sube *manual.mp3* o *manual.ogg* al repo o configura *MANUAL_AUDIO_URL* en Render para enviar la canción de *Manual — Anuel AA*.)_`,
+            text: `_(Sube *Anuel AA - El Manual (Audio Oficial).mp4* al repo o configura *MANUAL_AUDIO_URL* en Render para enviar la canción.)_`,
           });
         }
       } catch (err) {
@@ -418,4 +448,46 @@ async function startMiniAndy() {
         if (hasAudio) {
           const audioBuffer = fs.readFileSync(oggPath);
           const audioMedia = await prepareWAMessageMedia(
-            { audio
+            { audio: audioBuffer, mimetype: 'audio/ogg; codecs=opus', ptt: false },
+            { upload: sock.waUploadToServer }
+          );
+          if (audioMedia.audioMessage) {
+            audioMessageObj = {
+              ...audioMedia.audioMessage,
+              mimetype: 'audio/ogg; codecs=opus',
+              seconds: 5,
+            };
+          }
+        }
+
+        const stickerMessage = buildStickerWithAudioMessage(
+          stickerMedia.stickerMessage,
+          audioMessageObj
+        );
+
+        const waMsg = generateWAMessageFromContent(
+          chatId,
+          { stickerMessage },
+          { userJid: sock.user?.id || chatId, quoted: msg }
+        );
+
+        await sock.relayMessage(chatId, waMsg.message, { messageId: waMsg.key.id });
+        if (waMsg.key?.id) {
+          sentBotIds.add(waMsg.key.id);
+          setTimeout(() => sentBotIds.delete(waMsg.key.id), 60000);
+        }
+      } catch (err) {
+        console.error(`[${BOT_NAME}] Error convirtiendo sticker:`, err.message);
+        await sendBotReply({
+          text: `*[${BOT_NAME}]* No pude convertir el video. Asegúrate de que sea corto (hasta 5s).`,
+        });
+      } finally {
+        for (const f of [inputPath, webpPath, oggPath]) {
+          if (fs.existsSync(f)) fs.unlinkSync(f);
+        }
+      }
+    }
+  });
+}
+
+startMiniAndy();
