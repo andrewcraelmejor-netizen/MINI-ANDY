@@ -13,11 +13,23 @@ const pino = require('pino');
 const fs = require('fs');
 const path = require('path');
 const http = require('http');
+const https = require('https');
 const { execFile } = require('child_process');
 
 const BOT_NAME = 'MINI ANDY';
 const AUTH_DIR = path.join(__dirname, 'auth_mini_andy');
 const TEMP_DIR = path.join(__dirname, 'temp_mini_andy');
+
+// Opcional: pon aquí un enlace directo a un archivo de audio (.mp3 o .ogg) de "Manual"
+// o sube directamente `manual.mp3` / `manual.ogg` a la raíz del repositorio.
+const MANUAL_AUDIO_URL = process.env.MANUAL_AUDIO_URL || '';
+
+const MANUAL_AUDIO_CANDIDATES = [
+  path.join(__dirname, 'manual.ogg'),
+  path.join(__dirname, 'manual.mp3'),
+  path.join(__dirname, 'media', 'manual.ogg'),
+  path.join(__dirname, 'media', 'manual.mp3'),
+];
 
 if (!fs.existsSync(AUTH_DIR)) fs.mkdirSync(AUTH_DIR, { recursive: true });
 if (!fs.existsSync(TEMP_DIR)) fs.mkdirSync(TEMP_DIR, { recursive: true });
@@ -48,6 +60,60 @@ function runFfmpeg(args) {
       resolve(stdout);
     });
   });
+}
+
+function downloadFileToTemp(url, destPath, redirectsLeft = 4) {
+  return new Promise((resolve, reject) => {
+    const client = url.startsWith('https://') ? https : http;
+    const req = client.get(url, { headers: { 'User-Agent': 'Mozilla/5.0' } }, (res) => {
+      if (
+        res.statusCode >= 300 &&
+        res.statusCode < 400 &&
+        res.headers.location &&
+        redirectsLeft > 0
+      ) {
+        const nextUrl = new URL(res.headers.location, url).toString();
+        res.resume();
+        return resolve(downloadFileToTemp(nextUrl, destPath, redirectsLeft - 1));
+      }
+      if (res.statusCode !== 200) {
+        res.resume();
+        return reject(new Error(`HTTP ${res.statusCode}`));
+      }
+      const fileStream = fs.createWriteStream(destPath);
+      res.pipe(fileStream);
+      fileStream.on('finish', () => {
+        fileStream.close();
+        resolve(destPath);
+      });
+      fileStream.on('error', (err) => {
+        if (fs.existsSync(destPath)) fs.unlinkSync(destPath);
+        reject(err);
+      });
+    });
+    req.on('error', reject);
+    req.setTimeout(15000, () => {
+      req.destroy(new Error('Tiempo de espera agotado descargando audio'));
+    });
+  });
+}
+
+async function resolveManualAudioSource(tempId) {
+  for (const candidate of MANUAL_AUDIO_CANDIDATES) {
+    if (fs.existsSync(candidate) && fs.statSync(candidate).size > 200) {
+      return { filePath: candidate, cleanupPath: null };
+    }
+  }
+
+  if (MANUAL_AUDIO_URL && MANUAL_AUDIO_URL.trim()) {
+    const dlPath = path.join(TEMP_DIR, `manual_dl_${tempId}.bin`);
+    await downloadFileToTemp(MANUAL_AUDIO_URL.trim(), dlPath);
+    if (fs.existsSync(dlPath) && fs.statSync(dlPath).size > 200) {
+      return { filePath: dlPath, cleanupPath: dlPath };
+    }
+  }
+
+  return null;
 }
 
 // Helpers para codificar campos protobuf sin tocar librerías externas
@@ -210,8 +276,65 @@ async function startMiniAndy() {
       await sendBotReply({
         text:
           `MINI ANDY ACTIVO Y FUNCIONAL PARA EDILMA 💖\n` +
-          `• Responde o envía un video corto con *!sa* o *!sticker* para crear un sticker con sonido.`,
+          `• Responde o envía un video corto con *!sa* o *!sticker* para crear un sticker con sonido.\n` +
+          `• Escribe *!morenita* para un mensaje especial con *Manual — Anuel AA*.`,
       });
+      return;
+    }
+
+    if (cmd === '!morenita') {
+      const cartaAmor =
+        `Hola mi morenita hermosa, ¿qué tal estás? Increíble lo que uno puede hacer cuando está desocupado, ¿no? Jajajaja.\n\n` +
+        `Creé este comando porque quería recordarte que eres la mujer más increíble del mundo 🌎. Me llena de orgullo ver todo lo que estás haciendo, cómo te esfuerzas estudiando y sacando adelante a Yandel con tanta fortaleza. De verdad admiro muchísimo la mamá y la mujer que eres.\n\n` +
+        `También quería decirte, de todo corazón, que voy a hacer lo imposible para que te sientas cómoda, tranquila y feliz en nuestra relación. Voy a seguir trabajando duro cada día para salir adelante, mejorar en lo que haga falta y construir un buen futuro para los dos.\n\n` +
+        `Te amo mucho, mi morenita 💖`;
+
+      await sendBotReply({ text: cartaAmor });
+
+      const tempId = `${Date.now()}`;
+      const tempOgg = path.join(TEMP_DIR, `manual_${tempId}.ogg`);
+      let cleanupPath = null;
+
+      try {
+        const source = await resolveManualAudioSource(tempId);
+        if (source) {
+          cleanupPath = source.cleanupPath;
+          await runFfmpeg([
+            '-y',
+            '-i',
+            source.filePath,
+            '-vn',
+            '-c:a',
+            'libopus',
+            '-ar',
+            '48000',
+            '-ac',
+            '1',
+            '-b:a',
+            '64k',
+            tempOgg,
+          ]);
+          const audioBuffer = fs.readFileSync(tempOgg);
+          await sendBotReply({
+            audio: audioBuffer,
+            mimetype: 'audio/ogg; codecs=opus',
+            ptt: false,
+          });
+        } else {
+          await sendBotReply({
+            text: `_(Sube *manual.mp3* o *manual.ogg* al repo o configura *MANUAL_AUDIO_URL* en Render para enviar la canción de *Manual — Anuel AA*.)_`,
+          });
+        }
+      } catch (err) {
+        console.error(`[${BOT_NAME}] Error enviando audio Manual:`, err.message);
+        await sendBotReply({
+          text: `_(No pude cargar o convertir el audio de *Manual — Anuel AA* en este intento; revisa el archivo o el enlace.)_`,
+        });
+      } finally {
+        for (const f of [tempOgg, cleanupPath]) {
+          if (f && fs.existsSync(f)) fs.unlinkSync(f);
+        }
+      }
       return;
     }
 
@@ -295,46 +418,4 @@ async function startMiniAndy() {
         if (hasAudio) {
           const audioBuffer = fs.readFileSync(oggPath);
           const audioMedia = await prepareWAMessageMedia(
-            { audio: audioBuffer, mimetype: 'audio/ogg; codecs=opus', ptt: false },
-            { upload: sock.waUploadToServer }
-          );
-          if (audioMedia.audioMessage) {
-            audioMessageObj = {
-              ...audioMedia.audioMessage,
-              mimetype: 'audio/ogg; codecs=opus',
-              seconds: 5,
-            };
-          }
-        }
-
-        const stickerMessage = buildStickerWithAudioMessage(
-          stickerMedia.stickerMessage,
-          audioMessageObj
-        );
-
-        const waMsg = generateWAMessageFromContent(
-          chatId,
-          { stickerMessage },
-          { userJid: sock.user?.id || chatId, quoted: msg }
-        );
-
-        await sock.relayMessage(chatId, waMsg.message, { messageId: waMsg.key.id });
-        if (waMsg.key?.id) {
-          sentBotIds.add(waMsg.key.id);
-          setTimeout(() => sentBotIds.delete(waMsg.key.id), 60000);
-        }
-      } catch (err) {
-        console.error(`[${BOT_NAME}] Error convirtiendo sticker:`, err.message);
-        await sendBotReply({
-          text: `*[${BOT_NAME}]* No pude convertir el video. Asegúrate de que sea corto (hasta 5s).`,
-        });
-      } finally {
-        for (const f of [inputPath, webpPath, oggPath]) {
-          if (fs.existsSync(f)) fs.unlinkSync(f);
-        }
-      }
-    }
-  });
-}
-
-startMiniAndy();
+            { audio
