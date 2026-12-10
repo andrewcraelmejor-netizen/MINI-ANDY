@@ -21,15 +21,21 @@ const AUTH_DIR = path.join(__dirname, 'auth_mini_andy');
 const TEMP_DIR = path.join(__dirname, 'temp_mini_andy');
 
 const MANUAL_AUDIO_URL = process.env.MANUAL_AUDIO_URL || '';
+const MANUAL_CLIP_SECONDS = '35';
+
+const MORENITA_IMAGE_CANDIDATES = [
+  path.join(__dirname, '20260717_194218.jpg'),
+  path.join(__dirname, 'media', '20260717_194218.jpg'),
+];
 
 const MANUAL_AUDIO_CANDIDATES = [
-  path.join(__dirname, 'Anuel AA - El Manual (Audio Oficial).mp4'),
   path.join(__dirname, 'manual.ogg'),
   path.join(__dirname, 'manual.mp3'),
+  path.join(__dirname, 'Anuel AA - El Manual (Audio Oficial).mp4'),
   path.join(__dirname, 'manual.mp4'),
-  path.join(__dirname, 'media', 'Anuel AA - El Manual (Audio Oficial).mp4'),
   path.join(__dirname, 'media', 'manual.ogg'),
   path.join(__dirname, 'media', 'manual.mp3'),
+  path.join(__dirname, 'media', 'Anuel AA - El Manual (Audio Oficial).mp4'),
   path.join(__dirname, 'media', 'manual.mp4'),
 ];
 
@@ -62,6 +68,25 @@ function runFfmpeg(args) {
       resolve(stdout);
     });
   });
+}
+
+function findMorenitaImageFile() {
+  for (const candidate of MORENITA_IMAGE_CANDIDATES) {
+    if (fs.existsSync(candidate) && fs.statSync(candidate).size > 200) {
+      return candidate;
+    }
+  }
+  const targetLower = '20260717_194218.jpg';
+  for (const dir of [__dirname, path.join(__dirname, 'media')]) {
+    if (!fs.existsSync(dir)) continue;
+    for (const name of fs.readdirSync(dir)) {
+      if (name.toLowerCase() === targetLower) {
+        const full = path.join(dir, name);
+        if (fs.statSync(full).isFile() && fs.statSync(full).size > 200) return full;
+      }
+    }
+  }
+  return null;
 }
 
 function downloadFileToTemp(url, destPath, redirectsLeft = 4) {
@@ -103,11 +128,20 @@ function downloadFileToTemp(url, destPath, redirectsLeft = 4) {
 function findManualByKeywordInDir(dirPath) {
   if (!fs.existsSync(dirPath)) return null;
   const entries = fs.readdirSync(dirPath);
+  const oggMatch = entries.find((name) => {
+    const lower = name.toLowerCase();
+    return lower.includes('manual') && lower.endsWith('.ogg');
+  });
+  if (oggMatch) {
+    const full = path.join(dirPath, oggMatch);
+    if (fs.statSync(full).isFile() && fs.statSync(full).size > 200) return full;
+  }
+
   for (const name of entries) {
     const lower = name.toLowerCase();
     if (
       lower.includes('manual') &&
-      (lower.endsWith('.mp4') || lower.endsWith('.mp3') || lower.endsWith('.ogg'))
+      (lower.endsWith('.mp3') || lower.endsWith('.mp4'))
     ) {
       const full = path.join(dirPath, name);
       if (fs.statSync(full).isFile() && fs.statSync(full).size > 200) {
@@ -307,7 +341,7 @@ async function startMiniAndy() {
         text:
           `MINI ANDY ACTIVO Y FUNCIONAL PARA EDILMA 💖\n` +
           `• Responde o envía un video corto con *!sa* o *!sticker* para crear un sticker con sonido.\n` +
-          `• Escribe *!morenita* para un mensaje especial con *Manual — Anuel AA*.`,
+          `• Escribe *!morenita* para ver su detalle especial.`,
       });
       return;
     }
@@ -319,8 +353,19 @@ async function startMiniAndy() {
         `También quería decirte, de todo corazón, que voy a hacer lo imposible para que te sientas cómoda, tranquila y feliz en nuestra relación. Voy a seguir trabajando duro cada día para salir adelante, mejorar en lo que haga falta y construir un buen futuro para los dos.\n\n` +
         `Te amo mucho, mi morenita 💖`;
 
-      await sendBotReply({ text: cartaAmor });
+      // 1. Primero la imagen 20260717_194218.jpg
+      const imageFile = findMorenitaImageFile();
+      if (imageFile) {
+        await sendBotReply({
+          image: fs.readFileSync(imageFile),
+        });
+      } else {
+        await sendBotReply({
+          text: `_(Sube la foto *20260717_194218.jpg* a la raíz del repositorio para que aparezca primero en *!morenita*.)_`,
+        });
+      }
 
+      // 2. Luego un pedazo de la canción Manual (35s en OGG Opus a 48kHz)
       const tempId = `${Date.now()}`;
       const tempOgg = path.join(TEMP_DIR, `manual_${tempId}.ogg`);
       let cleanupPath = null;
@@ -333,6 +378,8 @@ async function startMiniAndy() {
             '-y',
             '-i',
             source.filePath,
+            '-t',
+            MANUAL_CLIP_SECONDS,
             '-vn',
             '-c:a',
             'libopus',
@@ -341,7 +388,9 @@ async function startMiniAndy() {
             '-ac',
             '1',
             '-b:a',
-            '64k',
+            '48k',
+            '-application',
+            'audio',
             tempOgg,
           ]);
           const audioBuffer = fs.readFileSync(tempOgg);
@@ -352,19 +401,22 @@ async function startMiniAndy() {
           });
         } else {
           await sendBotReply({
-            text: `_(Sube *Anuel AA - El Manual (Audio Oficial).mp4* al repo o configura *MANUAL_AUDIO_URL* en Render para enviar la canción.)_`,
+            text: `_(Sube *Anuel AA - El Manual (Audio Oficial).mp4* o *manual.ogg* al repo para enviar el pedazo de la canción.)_`,
           });
         }
       } catch (err) {
         console.error(`[${BOT_NAME}] Error enviando audio Manual:`, err.message);
         await sendBotReply({
-          text: `_(No pude cargar o convertir el audio de *Manual — Anuel AA* en este intento; revisa el archivo o el enlace.)_`,
+          text: `_(No pude convertir el pedazo de *Manual — Anuel AA* en este intento.)_`,
         });
       } finally {
         for (const f of [tempOgg, cleanupPath]) {
           if (f && fs.existsSync(f)) fs.unlinkSync(f);
         }
       }
+
+      // 3. Por último la carta
+      await sendBotReply({ text: cartaAmor });
       return;
     }
 
