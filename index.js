@@ -4,8 +4,6 @@ const {
   DisconnectReason,
   fetchLatestBaileysVersion,
   downloadContentFromMessage,
-  prepareWAMessageMedia,
-  generateWAMessageFromContent,
 } = require('@whiskeysockets/baileys');
 const ffmpegPath = require('@ffmpeg-installer/ffmpeg').path;
 const pino = require('pino');
@@ -21,6 +19,7 @@ const TEMP_DIR = path.join(__dirname, 'temp_mini_andy');
 if (!fs.existsSync(AUTH_DIR)) fs.mkdirSync(AUTH_DIR, { recursive: true });
 if (!fs.existsSync(TEMP_DIR)) fs.mkdirSync(TEMP_DIR, { recursive: true });
 
+// Restaurar sesión desde variable de entorno SESSION_BASE64 si existe
 if (process.env.SESSION_BASE64 && fs.readdirSync(AUTH_DIR).length === 0) {
   try {
     const raw = Buffer.from(process.env.SESSION_BASE64, 'base64').toString('utf8');
@@ -167,7 +166,10 @@ async function startMiniAndy() {
 
     if (cmd === '!menu' || cmd === '!miniandy') {
       await sendBotReply({
-        text: `MINI ANDY LISTO.\nESTE BOT FUE CREADO PARA EDILMA.\n• Responde o envía un video corto con *!sa* o *!sticker* para crear un sticker con su audio.`,
+        text:
+          `MINI ANDY LISTO.\n` +
+          `ESTE BOT FUE CREADO PARA EDILMA.\n` +
+          `• Responde o envía un video corto con *!sa* o *!sticker* para generar el clip animado con sonido en un solo envío.`,
       });
       return;
     }
@@ -187,9 +189,7 @@ async function startMiniAndy() {
 
       const id = `${Date.now()}`;
       const inputPath = path.join(TEMP_DIR, `${id}.mp4`);
-      const webpPath = path.join(TEMP_DIR, `${id}.webp`);
-      const oggPath = path.join(TEMP_DIR, `${id}.ogg`);
-      let hasAudio = false;
+      const outputVideoPath = path.join(TEMP_DIR, `${id}_out.mp4`);
 
       try {
         const stream = await downloadContentFromMessage(videoMsg, 'video');
@@ -197,7 +197,7 @@ async function startMiniAndy() {
         for await (const chunk of stream) chunks.push(chunk);
         fs.writeFileSync(inputPath, Buffer.concat(chunks));
 
-        // 1. Generar sticker animado (.webp)
+        // Convierte a video corto MP4 (hasta 5s) manteniendo el audio en una sola pieza
         await runFfmpeg([
           '-y',
           '-i',
@@ -205,75 +205,34 @@ async function startMiniAndy() {
           '-t',
           '5',
           '-vf',
-          'scale=512:512:force_original_aspect_ratio=decrease,pad=512:512:(ow-iw)/2:(oh-ih)/2:color=0x00000000,fps=15',
-          '-loop',
-          '0',
+          'scale=512:512:force_original_aspect_ratio=decrease,pad=512:512:(ow-iw)/2:(oh-ih)/2:color=black,fps=24',
+          '-c:v',
+          'libx264',
+          '-pix_fmt',
+          'yuv420p',
           '-preset',
-          'default',
-          '-an',
-          webpPath,
+          'ultrafast',
+          '-c:a',
+          'aac',
+          '-b:a',
+          '128k',
+          '-movflags',
+          '+faststart',
+          outputVideoPath,
         ]);
 
-        // 2. Extraer audio en formato OGG Opus (hasta 5s)
-        try {
-          await runFfmpeg([
-            '-y',
-            '-i',
-            inputPath,
-            '-t',
-            '5',
-            '-vn',
-            '-c:a',
-            'libopus',
-            '-b:a',
-            '64k',
-            oggPath,
-          ]);
-          if (fs.existsSync(oggPath) && fs.statSync(oggPath).size > 200) {
-            hasAudio = true;
-          }
-        } catch (_) {
-          hasAudio = false;
-        }
-
-        const stickerBuffer = fs.readFileSync(webpPath);
-        const stickerMedia = await prepareWAMessageMedia(
-          { sticker: stickerBuffer },
-          { upload: sock.waUploadToServer }
-        );
-
-        const stickerMessage = { ...stickerMedia.stickerMessage };
-
-        if (hasAudio) {
-          const audioBuffer = fs.readFileSync(oggPath);
-          const audioMedia = await prepareWAMessageMedia(
-            { audio: audioBuffer, mimetype: 'audio/ogg; codecs=opus', ptt: false },
-            { upload: sock.waUploadToServer }
-          );
-          if (audioMedia.audioMessage) {
-            // Adjunta el audio al sticker en un solo mensaje
-            stickerMessage[26] = audioMedia.audioMessage;
-          }
-        }
-
-        const waMsg = generateWAMessageFromContent(
-          chatId,
-          { stickerMessage },
-          { userJid: sock.user?.id || chatId, quoted: msg }
-        );
-
-        await sock.relayMessage(chatId, waMsg.message, { messageId: waMsg.key.id });
-        if (waMsg.key?.id) {
-          sentBotIds.add(waMsg.key.id);
-          setTimeout(() => sentBotIds.delete(waMsg.key.id), 60000);
-        }
-      } catch (err) {
-        console.error(`[${BOT_NAME}] Error convirtiendo sticker:`, err.message);
+        const videoBuffer = fs.readFileSync(outputVideoPath);
         await sendBotReply({
-          text: `*[${BOT_NAME}]* No pude convertir el video. Asegúrate de que sea corto (hasta 5s).`,
+          video: videoBuffer,
+          mimetype: 'video/mp4',
+        });
+      } catch (err) {
+        console.error(`[${BOT_NAME}] Error convirtiendo media:`, err.message);
+        await sendBotReply({
+          text: `*[${BOT_NAME}]* No pude procesar el video. Asegúrate de que sea corto (hasta 5s).`,
         });
       } finally {
-        for (const f of [inputPath, webpPath, oggPath]) {
+        for (const f of [inputPath, outputVideoPath]) {
           if (fs.existsSync(f)) fs.unlinkSync(f);
         }
       }
