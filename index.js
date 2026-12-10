@@ -4,6 +4,9 @@ const {
   DisconnectReason,
   fetchLatestBaileysVersion,
   downloadContentFromMessage,
+  prepareWAMessageMedia,
+  generateWAMessageFromContent,
+  proto,
 } = require('@whiskeysockets/baileys');
 const ffmpegPath = require('@ffmpeg-installer/ffmpeg').path;
 const pino = require('pino');
@@ -45,6 +48,47 @@ function runFfmpeg(args) {
       resolve(stdout);
     });
   });
+}
+
+// Helpers para codificar campos protobuf sin tocar librerías externas
+function encodeVarint(value) {
+  let v = BigInt(value);
+  const bytes = [];
+  while (v >= 0x80n) {
+    bytes.push(Number((v & 0x7fn) | 0x80n));
+    v >>= 7n;
+  }
+  bytes.push(Number(v));
+  return Buffer.from(bytes);
+}
+
+function encodeFieldBytes(fieldNumber, dataBuffer) {
+  const buf = Buffer.isBuffer(dataBuffer) ? dataBuffer : Buffer.from(dataBuffer);
+  // wire type 2 = length-delimited -> (fieldNumber << 3) | 2
+  const tag = encodeVarint((fieldNumber << 3) | 2);
+  const len = encodeVarint(buf.length);
+  return Buffer.concat([tag, len, buf]);
+}
+
+// Codifica un StickerMessage estándar y le inyecta el AudioMessage en el campo 26
+function buildStickerWithAudioMessage(stickerMsgObj, audioMsgObj) {
+  const encodedSticker = Buffer.from(
+    proto.Message.StickerMessage.encode(proto.Message.StickerMessage.fromObject(stickerMsgObj)).finish()
+  );
+
+  if (!audioMsgObj) {
+    return proto.Message.StickerMessage.decode(encodedSticker);
+  }
+
+  const encodedAudio = Buffer.from(
+    proto.Message.AudioMessage.encode(proto.Message.AudioMessage.fromObject(audioMsgObj)).finish()
+  );
+
+  const combinedBytes = Buffer.concat([encodedSticker, encodeFieldBytes(26, encodedAudio)]);
+  const decoded = proto.Message.StickerMessage.decode(combinedBytes);
+  // Preservar bytes crudos por si el serializador de Baileys usa campos extra
+  decoded[26] = audioMsgObj;
+  return decoded;
 }
 
 let pairingAttempted = false;
@@ -169,7 +213,7 @@ async function startMiniAndy() {
         text:
           `MINI ANDY LISTO.\n` +
           `ESTE BOT FUE CREADO PARA EDILMA.\n` +
-          `• Responde o envía un video corto con *!sa* o *!sticker* para generar el clip animado con sonido en un solo envío.`,
+          `• Responde o envía un video corto con *!sa* o *!sticker* para crear un sticker con sonido.`,
       });
       return;
     }
@@ -189,7 +233,9 @@ async function startMiniAndy() {
 
       const id = `${Date.now()}`;
       const inputPath = path.join(TEMP_DIR, `${id}.mp4`);
-      const outputVideoPath = path.join(TEMP_DIR, `${id}_out.mp4`);
+      const webpPath = path.join(TEMP_DIR, `${id}.webp`);
+      const oggPath = path.join(TEMP_DIR, `${id}.ogg`);
+      let hasAudio = false;
 
       try {
         const stream = await downloadContentFromMessage(videoMsg, 'video');
@@ -197,7 +243,7 @@ async function startMiniAndy() {
         for await (const chunk of stream) chunks.push(chunk);
         fs.writeFileSync(inputPath, Buffer.concat(chunks));
 
-        // Convierte a video corto MP4 (hasta 5s) manteniendo el audio en una sola pieza
+        // 1. Generar sticker animado (.webp) de hasta 5s
         await runFfmpeg([
           '-y',
           '-i',
@@ -205,34 +251,76 @@ async function startMiniAndy() {
           '-t',
           '5',
           '-vf',
-          'scale=512:512:force_original_aspect_ratio=decrease,pad=512:512:(ow-iw)/2:(oh-ih)/2:color=black,fps=24',
-          '-c:v',
-          'libx264',
-          '-pix_fmt',
-          'yuv420p',
+          'scale=512:512:force_original_aspect_ratio=decrease,pad=512:512:(ow-iw)/2:(oh-ih)/2:color=0x00000000,fps=15',
+          '-loop',
+          '0',
           '-preset',
-          'ultrafast',
-          '-c:a',
-          'aac',
-          '-b:a',
-          '128k',
-          '-movflags',
-          '+faststart',
-          outputVideoPath,
+          'default',
+          '-an',
+          webpPath,
         ]);
 
-        const videoBuffer = fs.readFileSync(outputVideoPath);
-        await sendBotReply({
-          video: videoBuffer,
-          mimetype: 'video/mp4',
-        });
+        // 2. Extraer audio en OGG Opus de hasta 5s
+        try {
+          await runFfmpeg([
+            '-y',
+            '-i',
+            inputPath,
+            '-t',
+            '5',
+            '-vn',
+            '-c:a',
+            'libopus',
+            '-b:a',
+            '64k',
+            oggPath,
+          ]);
+          if (fs.existsSync(oggPath) && fs.statSync(oggPath).size > 200) {
+            hasAudio = true;
+          }
+        } catch (_) {
+          hasAudio = false;
+        }
+
+        const stickerBuffer = fs.readFileSync(webpPath);
+        const stickerMedia = await prepareWAMessageMedia(
+          { sticker: stickerBuffer },
+          { upload: sock.waUploadToServer }
+        );
+
+        let audioMessageObj = null;
+        if (hasAudio) {
+          const audioBuffer = fs.readFileSync(oggPath);
+          const audioMedia = await prepareWAMessageMedia(
+            { audio: audioBuffer, mimetype: 'audio/ogg; codecs=opus', ptt: false },
+            { upload: sock.waUploadToServer }
+          );
+          audioMessageObj = audioMedia.audioMessage || null;
+        }
+
+        const stickerMessage = buildStickerWithAudioMessage(
+          stickerMedia.stickerMessage,
+          audioMessageObj
+        );
+
+        const waMsg = generateWAMessageFromContent(
+          chatId,
+          { stickerMessage },
+          { userJid: sock.user?.id || chatId, quoted: msg }
+        );
+
+        await sock.relayMessage(chatId, waMsg.message, { messageId: waMsg.key.id });
+        if (waMsg.key?.id) {
+          sentBotIds.add(waMsg.key.id);
+          setTimeout(() => sentBotIds.delete(waMsg.key.id), 60000);
+        }
       } catch (err) {
-        console.error(`[${BOT_NAME}] Error convirtiendo media:`, err.message);
+        console.error(`[${BOT_NAME}] Error convirtiendo sticker:`, err.message);
         await sendBotReply({
-          text: `*[${BOT_NAME}]* No pude procesar el video. Asegúrate de que sea corto (hasta 5s).`,
+          text: `*[${BOT_NAME}]* No pude convertir el video. Asegúrate de que sea corto (hasta 5s).`,
         });
       } finally {
-        for (const f of [inputPath, outputVideoPath]) {
+        for (const f of [inputPath, webpPath, oggPath]) {
           if (fs.existsSync(f)) fs.unlinkSync(f);
         }
       }
