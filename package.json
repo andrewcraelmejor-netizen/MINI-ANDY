@@ -1,12 +1,14 @@
 {
   "name": "mini-andy",
   "version": "1.0.0",
+  "description": "MINI ANDY WhatsApp bot",
   "main": "index.js",
   "scripts": {
     "start": "node index.js"
   },
   "dependencies": {
-    "@whiskeysockets/baileys": "^6.7.9",
+    "@whiskeysockets/baileys": "latest",
+    "@ffmpeg-installer/ffmpeg": "^1.1.0",
     "pino": "^9.0.0"
   }
 }
