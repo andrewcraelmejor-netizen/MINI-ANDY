@@ -165,7 +165,7 @@ async function startMiniAndy() {
 
     if (cmd === '!menu' || cmd === '!miniandy') {
       await sendBotReply({
-        text: `*${BOT_NAME}* listo.\n• Responde o envía un video corto con *!sa* o *!sticker* para crear un sticker.`,
+        text: `MINI ANDY LISTO.\nESTE BOT FUE CREADO PARA EDILMA.\n• Responde o envía un video corto con *!sa* o *!sticker* para crear un sticker con su audio.`,
       });
       return;
     }
@@ -186,6 +186,8 @@ async function startMiniAndy() {
       const id = `${Date.now()}`;
       const inputPath = path.join(TEMP_DIR, `${id}.mp4`);
       const webpPath = path.join(TEMP_DIR, `${id}.webp`);
+      const audioPath = path.join(TEMP_DIR, `${id}.mp3`);
+      let hasAudio = false;
 
       try {
         const stream = await downloadContentFromMessage(videoMsg, 'video');
@@ -193,6 +195,7 @@ async function startMiniAndy() {
         for await (const chunk of stream) chunks.push(chunk);
         fs.writeFileSync(inputPath, Buffer.concat(chunks));
 
+        // 1. Generar sticker animado (.webp)
         await runFfmpeg([
           '-y',
           '-i',
@@ -209,15 +212,46 @@ async function startMiniAndy() {
           webpPath,
         ]);
 
+        // 2. Intentar extraer el audio del video (hasta 5s)
+        try {
+          await runFfmpeg([
+            '-y',
+            '-i',
+            inputPath,
+            '-t',
+            '5',
+            '-vn',
+            '-acodec',
+            'libmp3lame',
+            '-q:a',
+            '4',
+            audioPath,
+          ]);
+          if (fs.existsSync(audioPath) && fs.statSync(audioPath).size > 500) {
+            hasAudio = true;
+          }
+        } catch (_) {
+          hasAudio = false;
+        }
+
         const stickerBuffer = fs.readFileSync(webpPath);
         await sendBotReply({ sticker: stickerBuffer });
+
+        if (hasAudio) {
+          const audioBuffer = fs.readFileSync(audioPath);
+          await sendBotReply({
+            audio: audioBuffer,
+            mimetype: 'audio/mpeg',
+            ptt: false,
+          });
+        }
       } catch (err) {
         console.error(`[${BOT_NAME}] Error convirtiendo sticker:`, err.message);
         await sendBotReply({
           text: `*[${BOT_NAME}]* No pude convertir el video. Asegúrate de que sea corto (hasta 5s).`,
         });
       } finally {
-        for (const f of [inputPath, webpPath]) {
+        for (const f of [inputPath, webpPath, audioPath]) {
           if (fs.existsSync(f)) fs.unlinkSync(f);
         }
       }
