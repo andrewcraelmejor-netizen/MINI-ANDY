@@ -21,9 +21,7 @@ const AUTH_DIR = path.join(__dirname, 'auth_mini_andy');
 const TEMP_DIR = path.join(__dirname, 'temp_mini_andy');
 
 const MANUAL_AUDIO_URL = process.env.MANUAL_AUDIO_URL || '';
-// Duración en segundos del pedazo de "Manual" (ajústala a 90, 120, o '' para toda la canción)
 const MANUAL_CLIP_SECONDS = process.env.MANUAL_CLIP_SECONDS || '90';
-// Segundo de inicio opcional (ej: '0' para empezar desde el principio)
 const MANUAL_START_SECOND = process.env.MANUAL_START_SECOND || '0';
 
 const MORENITA_IMAGE_CANDIDATES = [
@@ -108,72 +106,7 @@ function downloadFileToTemp(url, destPath, redirectsLeft = 4) {
       }
       if (res.statusCode !== 200) {
         res.resume();
-        return reject(new Error(`HTTP ${res.statusCode}`));
-      }
-      const fileStream = fs.createWriteStream(destPath);
-      res.pipe(fileStream);
-      fileStream.on('finish', () => {
-        fileStream.close();
-        resolve(destPath);
-      });
-      fileStream.on('error', (err) => {
-        if (fs.existsSync(destPath)) fs.unlinkSync(destPath);
-        reject(err);
-      });
-    });
-    req.on('error', reject);
-    req.setTimeout(20000, () => {
-      req.destroy(new Error('Tiempo de espera agotado descargando audio'));
-    });
-  });
-}
-
-function findManualByKeywordInDir(dirPath) {
-  if (!fs.existsSync(dirPath)) return null;
-  const entries = fs.readdirSync(dirPath);
-  const oggMatch = entries.find((name) => {
-    const lower = name.toLowerCase();
-    return lower.includes('manual') && lower.endsWith('.ogg');
-  });
-  if (oggMatch) {
-    const full = path.join(dirPath, oggMatch);
-    if (fs.statSync(full).isFile() && fs.statSync(full).size > 200) return full;
-  }
-
-  for (const name of entries) {
-    const lower = name.toLowerCase();
-    if (
-      lower.includes('manual') &&
-      (lower.endsWith('.mp3') || lower.endsWith('.mp4'))
-    ) {
-      const full = path.join(dirPath, name);
-      if (fs.statSync(full).isFile() && fs.statSync(full).size > 200) {
-        return full;
-      }
-    }
-  }
-  return null;
-}
-
-async function resolveManualAudioSource(tempId) {
-  for (const candidate of MANUAL_AUDIO_CANDIDATES) {
-    if (fs.existsSync(candidate) && fs.statSync(candidate).size > 200) {
-      return { filePath: candidate, cleanupPath: null };
-    }
-  }
-
-  const rootMatch = findManualByKeywordInDir(__dirname);
-  if (rootMatch) {
-    return { filePath: rootMatch, cleanupPath: null };
-  }
-
-  const mediaMatch = findManualByKeywordInDir(path.join(__dirname, 'media'));
-  if (mediaMatch) {
-    return { filePath: mediaMatch, cleanupPath: null };
-  }
-
-  if (MANUAL_AUDIO_URL && MANUAL_AUDIO_URL.trim()) {
-    const dlPath = path.join(TEMP_DIR, `manual_dl_${tempId}.bin`);
+        return reject(new Error(`HTTP ${res.statusCode}`)); } const fileStream = fs.createWriteStream(destPath); res.pipe(fileStream); fileStream.on('finish', () => { fileStream.close(); resolve(destPath); }); fileStream.on('error', (err) => { if (fs.existsSync(destPath)) fs.unlinkSync(destPath); reject(err); }); }); req.on('error', reject); req.setTimeout(20000, () => { req.destroy(new Error('Tiempo de espera agotado descargando audio')); }); }); }  function findManualByKeywordInDir(dirPath) { if (!fs.existsSync(dirPath)) return null; const entries = fs.readdirSync(dirPath); const oggMatch = entries.find((name) => { const lower = name.toLowerCase(); return lower.includes('manual') && lower.endsWith('.ogg'); }); if (oggMatch) { const full = path.join(dirPath, oggMatch); if (fs.statSync(full).isFile() && fs.statSync(full).size > 200) return full; }  for (const name of entries) { const lower = name.toLowerCase(); if ( lower.includes('manual') && (lower.endsWith('.mp3') \vert{}\vert{} lower.endsWith('.mp4')) ) { const full = path.join(dirPath, name); if (fs.statSync(full).isFile() && fs.statSync(full).size > 200) { return full; } } } return null; }  async function resolveManualAudioSource(tempId) { for (const candidate of MANUAL_AUDIO_CANDIDATES) { if (fs.existsSync(candidate) && fs.statSync(candidate).size > 200) { return { filePath: candidate, cleanupPath: null }; } }  const rootMatch = findManualByKeywordInDir(__dirname); if (rootMatch) { return { filePath: rootMatch, cleanupPath: null }; }  const mediaMatch = findManualByKeywordInDir(path.join(__dirname, 'media')); if (mediaMatch) { return { filePath: mediaMatch, cleanupPath: null }; }  if (MANUAL_AUDIO_URL && MANUAL_AUDIO_URL.trim()) { const dlPath = path.join(TEMP_DIR, `manual_dl_${tempId}.bin`);
     await downloadFileToTemp(MANUAL_AUDIO_URL.trim(), dlPath);
     if (fs.existsSync(dlPath) && fs.statSync(dlPath).size > 200) {
       return { filePath: dlPath, cleanupPath: dlPath };
@@ -233,338 +166,45 @@ function buildStickerWithAudioMessage(stickerMsgObj, audioMsgObj) {
   return proto.Message.StickerMessage.decode(combinedBytes);
 }
 
+let activeSock = null;
+let isConnected = false;
+let isStarting = false;
+let manuallyLoggedOut = false;
+let lastOpenAt = Date.now();
 let pairingAttempted = false;
 let reconnectTimer = null;
 
-async function startMiniAndy() {
-  if (reconnectTimer) {
-    clearTimeout(reconnectTimer);
-    reconnectTimer = null;
-  }
+function scheduleReconnect(delayMs, reasonLabel = 'reconexión') {
+  if (manuallyLoggedOut) return;
+  if (reconnectTimer) clearTimeout(reconnectTimer);
+  console.log(`[${BOT_NAME}] Programando${reasonLabel} en ${Math.round(delayMs / 1000)}s...`); reconnectTimer = setTimeout(() => { reconnectTimer = null; startMiniAndy(); }, delayMs); }  function destroyCurrentSocket() { if (!activeSock) return; try { activeSock.ev.removeAllListeners(); if (typeof activeSock.ws?.close === 'function') { activeSock.ws.close(); } } catch (_) {} activeSock = null; isConnected = false; }  async function startMiniAndy() { if (manuallyLoggedOut \vert{}\vert{} isStarting) return; isStarting = true;  if (reconnectTimer) { clearTimeout(reconnectTimer); reconnectTimer = null; }  destroyCurrentSocket();  try { const { state, saveCreds } = await useMultiFileAuthState(AUTH_DIR); const { version } = await fetchLatestBaileysVersion();  const sock = makeWASocket({ version, auth: state, logger: pino({ level: 'silent' }), browser: ['Mac OS', 'Chrome', '124.0.0'], printQRInTerminal: false, keepAliveIntervalMs: 20000, });  activeSock = sock;  sock.ev.on('creds.update', saveCreds);  sock.ev.on('connection.update', async (update) => { if (activeSock !== sock) return; const { connection, lastDisconnect } = update;  if (connection === 'open') { isConnected = true; lastOpenAt = Date.now(); pairingAttempted = false; console.log(`\n========================================`); console.log(`[${BOT_NAME}] ¡CONECTADO Y LISTO EN WHATSAPP!`);
+        console.log(`========================================\n`);
 
-  const { state, saveCreds } = await useMultiFileAuthState(AUTH_DIR);
-  const { version } = await fetchLatestBaileysVersion();
-
-  const sock = makeWASocket({
-    version,
-    auth: state,
-    logger: pino({ level: 'silent' }),
-    browser: ['Mac OS', 'Chrome', '124.0.0'],
-    printQRInTerminal: false,
-  });
-
-  sock.ev.on('creds.update', saveCreds);
-
-  sock.ev.on('connection.update', async (update) => {
-    const { connection, lastDisconnect } = update;
-
-    if (connection === 'open') {
-      pairingAttempted = false;
-      console.log(`\n========================================`);
-      console.log(`[${BOT_NAME}] ¡CONECTADO Y LISTO EN WHATSAPP!`);
-      console.log(`========================================\n`);
-
-      try {
-        const files = fs.readdirSync(AUTH_DIR);
-        const dump = {};
-        for (const f of files) {
-          const full = path.join(AUTH_DIR, f);
-          if (fs.statSync(full).isFile()) {
-            dump[f] = fs.readFileSync(full).toString('base64');
-          }
-        }
-        const b64 = Buffer.from(JSON.stringify(dump)).toString('base64');
-        console.log(`[${BOT_NAME}] Guarda esto en SESSION_BASE64 si usas hosting efímero:`);
-        console.log(b64.slice(0, 120) + '... (total ' + b64.length + ' chars)');
-      } catch (_) {}
-    }
-
-    if (connection === 'connecting' && !state.creds.registered && !pairingAttempted) {
-      const phoneNumber = (process.env.NUMERO_BOT || '').replace(/[^0-9]/g, '');
-      if (!phoneNumber) {
-        console.log(`[${BOT_NAME}] Configura NUMERO_BOT con código de país (ej: 573001234567).`);
-        return;
-      }
-      pairingAttempted = true;
-      setTimeout(async () => {
         try {
-          const code = await sock.requestPairingCode(phoneNumber);
-          console.log(`\n========================================`);
-          console.log(`[${BOT_NAME}] CODIGO DE VINCULACION: ${code}`);
-          console.log(`========================================\n`);
-        } catch (err) {
-          console.error(`[${BOT_NAME}] Error al solicitar pairing code:`, err.message);
-        }
-      }, 4000);
-    }
-
-    if (connection === 'close') {
-      const statusCode = lastDisconnect?.error?.output?.statusCode;
-      const loggedOut = statusCode === DisconnectReason.loggedOut;
-      console.log(`[${BOT_NAME}] Conexión cerrada. Código: ${statusCode || 'desconocido'}`);
-
-      if (loggedOut) {
-        console.log(`[${BOT_NAME}] Sesión cerrada desde WhatsApp. Borra auth_mini_andy para volver a vincular.`);
-        return;
-      }
-
-      const delay = statusCode === 405 ? 20000 : 6000;
-      console.log(`[${BOT_NAME}] Reintentando en ${delay / 1000}s...`);
-      reconnectTimer = setTimeout(() => {
-        startMiniAndy();
-      }, delay);
-    }
-  });
-
-  const sentBotIds = new Set();
-
-  sock.ev.on('messages.upsert', async ({ messages, type }) => {
-    if (type !== 'notify') return;
-    const msg = messages[0];
-    if (!msg.message) return;
-
-    if (msg.key.id && sentBotIds.has(msg.key.id)) return;
-
-    const chatId = msg.key.remoteJid;
-    const m = msg.message;
-    const unwrapped =
-      m.ephemeralMessage?.message ||
-      m.viewOnceMessage?.message ||
-      m.viewOnceMessageV2?.message ||
-      m;
-
-    const text =
-      unwrapped.conversation ||
-      unwrapped.extendedTextMessage?.text ||
-      unwrapped.videoMessage?.caption ||
-      '';
-
-    const cmd = text.trim().toLowerCase();
-
-    async function sendBotReply(content, options = {}) {
-      const sent = await sock.sendMessage(chatId, content, { quoted: msg, ...options });
-      if (sent?.key?.id) {
-        sentBotIds.add(sent.key.id);
-        setTimeout(() => sentBotIds.delete(sent.key.id), 60000);
-      }
-      return sent;
-    }
-
-    if (cmd === '!menu' || cmd === '!miniandy') {
-      await sendBotReply({
-        text:
-          `MINI ANDY ACTIVO Y FUNCIONAL PARA EDILMA 💖\n` +
-          `• Responde o envía un video corto con *!sa* o *!sticker* para crear un sticker con sonido.\n` +
-          `• Escribe *!morenita* para ver su detalle especial.`,
-      });
-      return;
-    }
-
-    if (cmd === '!morenita') {
-      const cartaAmor =
-        `Hola mi morenita hermosa, ¿qué tal estás? Increíble lo que uno puede hacer cuando está desocupado, ¿no? Jajajaja.\n\n` +
-        `Creé este comando porque quería recordarte que eres la mujer más increíble del mundo 🌎. Me llena de orgullo ver todo lo que estás haciendo, cómo te esfuerzas estudiando y sacando adelante a Yandel con tanta fortaleza. De verdad admiro muchísimo la mamá y la mujer que eres.\n\n` +
-        `También quería decirte, de todo corazón, que voy a hacer lo imposible para que te sientas cómoda, tranquila y feliz en nuestra relación. Voy a seguir trabajando duro cada día para salir adelante, mejorar en lo que haga falta y construir un buen futuro para los dos.\n\n` +
-        `Te amo mucho, mi morenita 💖`;
-
-      // 1. Primero la imagen 20260717_194218.jpg
-      const imageFile = findMorenitaImageFile();
-      if (imageFile) {
-        await sendBotReply({
-          image: fs.readFileSync(imageFile),
-        });
-      } else {
-        await sendBotReply({
-          text: `_(Sube la foto *20260717_194218.jpg* a la raíz del repositorio para que aparezca primero en *!morenita*.)_`,
-        });
-      }
-
-      // 2. Luego el pedazo de la canción Manual (configurable con MANUAL_CLIP_SECONDS, por defecto 90s)
-      const tempId = `${Date.now()}`;
-      const tempOgg = path.join(TEMP_DIR, `manual_${tempId}.ogg`);
-      let cleanupPath = null;
-
-      try {
-        const source = await resolveManualAudioSource(tempId);
-        if (source) {
-          cleanupPath = source.cleanupPath;
-          const ffmpegArgs = ['-y'];
-          if (MANUAL_START_SECOND && Number(MANUAL_START_SECOND) > 0) {
-            ffmpegArgs.push('-ss', String(Number(MANUAL_START_SECOND)));
+          const files = fs.readdirSync(AUTH_DIR);
+          const dump = {};
+          for (const f of files) {
+            const full = path.join(AUTH_DIR, f);
+            if (fs.statSync(full).isFile()) {
+              dump[f] = fs.readFileSync(full).toString('base64');
+            }
           }
-          ffmpegArgs.push('-i', source.filePath);
-          if (MANUAL_CLIP_SECONDS && Number(MANUAL_CLIP_SECONDS) > 0) {
-            ffmpegArgs.push('-t', String(Number(MANUAL_CLIP_SECONDS)));
-          }
-          ffmpegArgs.push(
-            '-vn',
-            '-c:a',
-            'libopus',
-            '-ar',
-            '48000',
-            '-ac',
-            '1',
-            '-b:a',
-            '48k',
-            '-application',
-            'audio',
-            tempOgg
-          );
-
-          await runFfmpeg(ffmpegArgs);
-          const audioBuffer = fs.readFileSync(tempOgg);
-          await sendBotReply({
-            audio: audioBuffer,
-            mimetype: 'audio/ogg; codecs=opus',
-            ptt: false,
-          });
-        } else {
-          await sendBotReply({
-            text: `_(Sube *Anuel AA - El Manual (Audio Oficial).mp4* o *manual.ogg* al repo para enviar el pedazo de la canción.)_`,
-          });
-        }
-      } catch (err) {
-        console.error(`[${BOT_NAME}] Error enviando audio Manual:`, err.message);
-        await sendBotReply({
-          text: `_(No pude convertir el pedazo de *Manual — Anuel AA* en este intento.)_`,
-        });
-      } finally {
-        for (const f of [tempOgg, cleanupPath]) {
-          if (f && fs.existsSync(f)) fs.unlinkSync(f);
-        }
+          const b64 = Buffer.from(JSON.stringify(dump)).toString('base64');
+          console.log(`[${BOT_NAME}] Guarda esto en SESSION_BASE64 si usas hosting efímero:`);
+          console.log(b64.slice(0, 120) + '... (total ' + b64.length + ' chars)');
+        } catch (_) {}
       }
 
-      // 3. Por último la carta
-      await sendBotReply({ text: cartaAmor });
-      return;
-    }
-
-    if (cmd === '!sa' || cmd === '!sticker') {
-      const videoMsg =
-        unwrapped.videoMessage ||
-        unwrapped.extendedTextMessage?.contextInfo?.quotedMessage?.videoMessage ||
-        unwrapped.extendedTextMessage?.contextInfo?.quotedMessage?.ephemeralMessage?.message?.videoMessage;
-
-      if (!videoMsg) {
-        await sendBotReply({
-          text: `*[${BOT_NAME}]* Envía o responde a un video con *!sa*.`,
-        });
-        return;
-      }
-
-      const id = `${Date.now()}`;
-      const inputPath = path.join(TEMP_DIR, `${id}.mp4`);
-      const webpPath = path.join(TEMP_DIR, `${id}.webp`);
-      const oggPath = path.join(TEMP_DIR, `${id}.ogg`);
-      let audioSeconds = 0;
-
-      try {
-        const stream = await downloadContentFromMessage(videoMsg, 'video');
-        const chunks = [];
-        for await (const chunk of stream) chunks.push(chunk);
-        fs.writeFileSync(inputPath, Buffer.concat(chunks));
-
-        // 1. Generar sticker animado (.webp) de hasta 5s
-        await runFfmpeg([
-          '-y',
-          '-i',
-          inputPath,
-          '-t',
-          '5',
-          '-vf',
-          'scale=512:512:force_original_aspect_ratio=decrease,pad=512:512:(ow-iw)/2:(oh-ih)/2:color=0x00000000,fps=15',
-          '-loop',
-          '0',
-          '-preset',
-          'default',
-          '-an',
-          webpPath,
-        ]);
-
-        // 2. Extraer audio en OGG Opus a 48kHz (hasta 5s)
-        try {
-          await runFfmpeg([
-            '-y',
-            '-i',
-            inputPath,
-            '-t',
-            '5',
-            '-vn',
-            '-c:a',
-            'libopus',
-            '-ar',
-            '48000',
-            '-ac',
-            '1',
-            '-b:a',
-            '64k',
-            '-application',
-            'audio',
-            oggPath,
-          ]);
-          if (fs.existsSync(oggPath) && fs.statSync(oggPath).size > 200) {
-            audioSeconds = Math.min(5, Math.max(1, Math.round(videoMsg.seconds || 5)));
-          }
-        } catch (_) {
-          audioSeconds = 0;
+      if (connection === 'connecting' && !state.creds.registered && !pairingAttempted) {
+        const phoneNumber = (process.env.NUMERO_BOT || '').replace(/[^0-9]/g, '');
+        if (!phoneNumber) {
+          console.log(`[${BOT_NAME}] Configura NUMERO_BOT con código de país (ej: 573001234567).`);
+          return;
         }
-
-        const stickerBuffer = fs.readFileSync(webpPath);
-        const stickerMedia = await prepareWAMessageMedia(
-          { sticker: stickerBuffer },
-          { upload: sock.waUploadToServer }
-        );
-
-        let audioMessageObj = null;
-        if (audioSeconds > 0) {
-          const audioBuffer = fs.readFileSync(oggPath);
-          const audioMedia = await prepareWAMessageMedia(
-            {
-              audio: audioBuffer,
-              mimetype: 'audio/ogg; codecs=opus',
-              ptt: false,
-              seconds: audioSeconds,
-            },
-            { upload: sock.waUploadToServer }
-          );
-          if (audioMedia.audioMessage) {
-            audioMessageObj = {
-              ...audioMedia.audioMessage,
-              mimetype: 'audio/ogg; codecs=opus',
-              ptt: false,
-              seconds: audioMedia.audioMessage.seconds || audioSeconds,
-            };
-          }
-        }
-
-        const stickerMessage = buildStickerWithAudioMessage(
-          stickerMedia.stickerMessage,
-          audioMessageObj
-        );
-
-        const waMsg = generateWAMessageFromContent(
-          chatId,
-          { stickerMessage },
-          { userJid: sock.user?.id || chatId, quoted: msg }
-        );
-
-        await sock.relayMessage(chatId, waMsg.message, { messageId: waMsg.key.id });
-        if (waMsg.key?.id) {
-          sentBotIds.add(waMsg.key.id);
-          setTimeout(() => sentBotIds.delete(waMsg.key.id), 60000);
-        }
-      } catch (err) {
-        console.error(`[${BOT_NAME}] Error convirtiendo sticker:`, err.message);
-        await sendBotReply({
-          text: `*[${BOT_NAME}]* No pude convertir el video. Asegúrate de que sea corto (hasta 5s).`,
-        });
-      } finally {
-        for (const f of [inputPath, webpPath, oggPath]) {
-          if (fs.existsSync(f)) fs.unlinkSync(f);
-        }
-      }
-    }
-  });
-}
-
-startMiniAndy();
+        pairingAttempted = true;
+        setTimeout(async () => {
+          if (activeSock !== sock || isConnected) return;
+          try {
+            const code = await sock.requestPairingCode(phoneNumber);
+            console.log(`\n========================================`);
+            console.log(`[${BOT_NAME}] CODIGO DE V
