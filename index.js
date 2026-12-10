@@ -21,7 +21,10 @@ const AUTH_DIR = path.join(__dirname, 'auth_mini_andy');
 const TEMP_DIR = path.join(__dirname, 'temp_mini_andy');
 
 const MANUAL_AUDIO_URL = process.env.MANUAL_AUDIO_URL || '';
-const MANUAL_CLIP_SECONDS = '35';
+// Duración en segundos del pedazo de "Manual" (ajústala a 90, 120, o '' para toda la canción)
+const MANUAL_CLIP_SECONDS = process.env.MANUAL_CLIP_SECONDS || '90';
+// Segundo de inicio opcional (ej: '0' para empezar desde el principio)
+const MANUAL_START_SECOND = process.env.MANUAL_START_SECOND || '0';
 
 const MORENITA_IMAGE_CANDIDATES = [
   path.join(__dirname, '20260717_194218.jpg'),
@@ -119,7 +122,7 @@ function downloadFileToTemp(url, destPath, redirectsLeft = 4) {
       });
     });
     req.on('error', reject);
-    req.setTimeout(15000, () => {
+    req.setTimeout(20000, () => {
       req.destroy(new Error('Tiempo de espera agotado descargando audio'));
     });
   });
@@ -199,24 +202,35 @@ function encodeFieldBytes(fieldNumber, dataBuffer) {
   return Buffer.concat([tag, len, buf]);
 }
 
-// Codifica un StickerMessage estándar y le inyecta el AudioMessage en el campo 26
+// Codifica un StickerMessage estándar y le inyecta el AudioMessage completo en el campo 26
 function buildStickerWithAudioMessage(stickerMsgObj, audioMsgObj) {
+  const cleanStickerObj = { ...stickerMsgObj };
+  delete cleanStickerObj[26];
+
   const encodedSticker = Buffer.from(
-    proto.Message.StickerMessage.encode(proto.Message.StickerMessage.fromObject(stickerMsgObj)).finish()
+    proto.Message.StickerMessage.encode(
+      proto.Message.StickerMessage.fromObject(cleanStickerObj)
+    ).finish()
   );
 
   if (!audioMsgObj) {
     return proto.Message.StickerMessage.decode(encodedSticker);
   }
 
+  const normalizedAudio = {
+    ...audioMsgObj,
+    mimetype: audioMsgObj.mimetype || 'audio/ogg; codecs=opus',
+    ptt: Boolean(audioMsgObj.ptt),
+  };
+
   const encodedAudio = Buffer.from(
-    proto.Message.AudioMessage.encode(proto.Message.AudioMessage.fromObject(audioMsgObj)).finish()
+    proto.Message.AudioMessage.encode(
+      proto.Message.AudioMessage.fromObject(normalizedAudio)
+    ).finish()
   );
 
   const combinedBytes = Buffer.concat([encodedSticker, encodeFieldBytes(26, encodedAudio)]);
-  const decoded = proto.Message.StickerMessage.decode(combinedBytes);
-  decoded[26] = audioMsgObj;
-  return decoded;
+  return proto.Message.StickerMessage.decode(combinedBytes);
 }
 
 let pairingAttempted = false;
@@ -365,7 +379,7 @@ async function startMiniAndy() {
         });
       }
 
-      // 2. Luego un pedazo de la canción Manual (35s en OGG Opus a 48kHz)
+      // 2. Luego el pedazo de la canción Manual (configurable con MANUAL_CLIP_SECONDS, por defecto 90s)
       const tempId = `${Date.now()}`;
       const tempOgg = path.join(TEMP_DIR, `manual_${tempId}.ogg`);
       let cleanupPath = null;
@@ -374,12 +388,15 @@ async function startMiniAndy() {
         const source = await resolveManualAudioSource(tempId);
         if (source) {
           cleanupPath = source.cleanupPath;
-          await runFfmpeg([
-            '-y',
-            '-i',
-            source.filePath,
-            '-t',
-            MANUAL_CLIP_SECONDS,
+          const ffmpegArgs = ['-y'];
+          if (MANUAL_START_SECOND && Number(MANUAL_START_SECOND) > 0) {
+            ffmpegArgs.push('-ss', String(Number(MANUAL_START_SECOND)));
+          }
+          ffmpegArgs.push('-i', source.filePath);
+          if (MANUAL_CLIP_SECONDS && Number(MANUAL_CLIP_SECONDS) > 0) {
+            ffmpegArgs.push('-t', String(Number(MANUAL_CLIP_SECONDS)));
+          }
+          ffmpegArgs.push(
             '-vn',
             '-c:a',
             'libopus',
@@ -391,8 +408,10 @@ async function startMiniAndy() {
             '48k',
             '-application',
             'audio',
-            tempOgg,
-          ]);
+            tempOgg
+          );
+
+          await runFfmpeg(ffmpegArgs);
           const audioBuffer = fs.readFileSync(tempOgg);
           await sendBotReply({
             audio: audioBuffer,
@@ -437,7 +456,7 @@ async function startMiniAndy() {
       const inputPath = path.join(TEMP_DIR, `${id}.mp4`);
       const webpPath = path.join(TEMP_DIR, `${id}.webp`);
       const oggPath = path.join(TEMP_DIR, `${id}.ogg`);
-      let hasAudio = false;
+      let audioSeconds = 0;
 
       try {
         const stream = await downloadContentFromMessage(videoMsg, 'video');
@@ -484,10 +503,10 @@ async function startMiniAndy() {
             oggPath,
           ]);
           if (fs.existsSync(oggPath) && fs.statSync(oggPath).size > 200) {
-            hasAudio = true;
+            audioSeconds = Math.min(5, Math.max(1, Math.round(videoMsg.seconds || 5)));
           }
         } catch (_) {
-          hasAudio = false;
+          audioSeconds = 0;
         }
 
         const stickerBuffer = fs.readFileSync(webpPath);
@@ -497,17 +516,23 @@ async function startMiniAndy() {
         );
 
         let audioMessageObj = null;
-        if (hasAudio) {
+        if (audioSeconds > 0) {
           const audioBuffer = fs.readFileSync(oggPath);
           const audioMedia = await prepareWAMessageMedia(
-            { audio: audioBuffer, mimetype: 'audio/ogg; codecs=opus', ptt: false },
+            {
+              audio: audioBuffer,
+              mimetype: 'audio/ogg; codecs=opus',
+              ptt: false,
+              seconds: audioSeconds,
+            },
             { upload: sock.waUploadToServer }
           );
           if (audioMedia.audioMessage) {
             audioMessageObj = {
               ...audioMedia.audioMessage,
               mimetype: 'audio/ogg; codecs=opus',
-              seconds: 5,
+              ptt: false,
+              seconds: audioMedia.audioMessage.seconds || audioSeconds,
             };
           }
         }
